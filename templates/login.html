@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>MydirAdmin · 登录</title>
+<link rel="icon" href="data:">
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}?v=5">
+</head>
+<body class="login-body">
+  <div class="login-box">
+    <h1>MydirAdmin</h1>
+    <p class="login-sub">注入栏目管理端</p>
+    {% if error %}<div class="msg error">{{ error }}</div>{% endif %}
+    {% if first_run %}<div class="msg hint">首次启动，默认密码 <b>admin123</b>，登录后可修改。</div>{% endif %}
+    <form method="post" action="{{ url_for('login') }}">
+      <label class="field-label" for="password">管理密码</label>
+      <input class="input" id="password" name="password" type="password"
+             autocomplete="current-password" autofocus required>
+      <button class="btn primary block" type="submit">登录</button>
+    </form>
+    <p class="login-foot">仅限电脑与平板同一网络内使用</p>
+  </div>
+</body>
+</html>
