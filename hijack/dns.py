@@ -32,7 +32,9 @@ class DNSQuery:
     def __init__(self, data):
         self.data = data
         self.domain = ""
-        if len(data) < 13 or (data[2] >> 3) & 15 != 0:
+        self.qtype = None
+        self.question_end = None
+        if len(data) < 13 or data[2] & 0x80 or (data[2] >> 3) & 15 != 0 or data[4:6] != b"\x00\x01":
             return
         pos = 12
         labels = []
@@ -45,13 +47,22 @@ class DNSQuery:
                 return
             labels.append(data[pos + 1:pos + 1 + length].decode("ascii", "ignore"))
             pos += length + 1
+        if pos >= len(data) or pos + 5 > len(data):
+            return
+        self.qtype = int.from_bytes(data[pos + 1:pos + 3], "big")
+        if data[pos + 3:pos + 5] != b"\x00\x01":
+            return
+        self.question_end = pos + 5
         self.domain = ".".join(labels)
 
     def build_response(self, ip):
-        pkt = self.data[:2] + b"\x85\x80"
-        pkt += self.data[4:6] + self.data[4:6] + b"\x00\x00\x00\x00" + self.data[12:]
-        pkt += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04"
-        pkt += bytes(int(x) for x in ip.split("."))
+        is_a = self.qtype == 1
+        pkt = self.data[:2] + bytes([0x84 | (self.data[2] & 1), 0x80])
+        pkt += b"\x00\x01" + (b"\x00\x01" if is_a else b"\x00\x00")
+        pkt += b"\x00\x00\x00\x00" + self.data[12:self.question_end]
+        if is_a:
+            pkt += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04"
+            pkt += bytes(int(x) for x in ip.split("."))
         return pkt
 
 

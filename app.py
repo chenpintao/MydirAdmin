@@ -12,6 +12,8 @@ import json
 import os
 import shutil
 import socket
+import tempfile
+import threading
 import time
 import uuid
 
@@ -66,10 +68,14 @@ def _load_list(path):
 
 
 def _save_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".mydir-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _ensure_files():
@@ -103,7 +109,8 @@ def _inject():
     data = dict(DEFAULT_INJECT)
     data.update(_load_json(INJECT_PATH, {}))
     ids = dict(DEFAULT_INJECT["ids"])
-    ids.update(data.get("ids") or {})
+    if isinstance(data.get("ids"), dict):
+        ids.update(data["ids"])
     data["ids"] = ids
     return data
 
@@ -114,6 +121,7 @@ def _admin_hint():
 
 
 FIRST_RUN = not os.path.isfile(ADMIN_PATH)
+_config_lock = threading.RLock()
 
 
 # ----------------------------- 本机地址 -----------------------------
@@ -210,6 +218,7 @@ def _validate_extras(cols):
         return value
 
     result = []
+    seen = set()
     for col in cols:
         if not isinstance(col, dict):
             continue
@@ -222,10 +231,14 @@ def _validate_extras(cols):
             cid = int(col.get("id"))
         except (TypeError, ValueError):
             cid = 0
-        if cid not in old:
+        if cid not in old or cid in seen:
             cid = take_id()
+        seen.add(cid)
         pages = []
-        for pg in (col.get("pages") or [])[:30]:
+        raw_pages = col.get("pages") or []
+        if not isinstance(raw_pages, list) or len(raw_pages) > 30:
+            return None, "每个栏目最多 30 篇文章"
+        for pg in raw_pages:
             if not isinstance(pg, dict):
                 continue
             title = str(pg.get("title") or "").strip()
@@ -238,8 +251,9 @@ def _validate_extras(cols):
                 pid = int(pg.get("id"))
             except (TypeError, ValueError):
                 pid = 0
-            if pid not in old.get(cid, set()):
+            if pid not in old.get(cid, set()) or pid in seen:
                 pid = take_id()
+            seen.add(pid)
             pages.append({"id": pid, "title": title, "content": content})
         result.append({"id": cid, "name": name, "pages": pages})
     return result, None
@@ -247,6 +261,7 @@ def _validate_extras(cols):
 
 # ----------------------------- Flask -----------------------------
 app = Flask(__name__)
+_ensure_files()
 app.config.update(
     SECRET_KEY=_secret_key(),
     SESSION_COOKIE_HTTPONLY=True,
@@ -254,7 +269,6 @@ app.config.update(
     JSON_AS_ASCII=False,
     MAX_CONTENT_LENGTH=48 * 1024 * 1024,
 )
-_ensure_files()
 
 
 def logged_in():
@@ -336,10 +350,13 @@ def api_inject():
     if request.method == "GET":
         return jsonify({"ok": True, "data": _inject()})
     payload = request.get_json(silent=True) or {}
-    cleaned, error = _validate(payload)
-    if error:
-        return jsonify({"ok": False, "error": error}), 400
-    _save_json(INJECT_PATH, cleaned)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "数据结构错误"}), 400
+    with _config_lock:
+        cleaned, error = _validate(payload)
+        if error:
+            return jsonify({"ok": False, "error": error}), 400
+        _save_json(INJECT_PATH, cleaned)
     log.write("ADMIN", "注入配置已保存：%s › %s › %s → %s" % (
         cleaned["topic_name"], cleaned["col_name"], cleaned["page_title"],
         cleaned["link_url"] or "本机IP:8050"))
@@ -354,12 +371,15 @@ def api_extras():
     if request.method == "GET":
         return jsonify({"ok": True, "cols": _inject().get("extra_cols") or []})
     payload = request.get_json(silent=True) or {}
-    cols, error = _validate_extras(payload.get("cols"))
-    if error:
-        return jsonify({"ok": False, "error": error}), 400
-    data = _inject()
-    data["extra_cols"] = cols
-    _save_json(INJECT_PATH, data)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "数据结构错误"}), 400
+    with _config_lock:
+        cols, error = _validate_extras(payload.get("cols"))
+        if error:
+            return jsonify({"ok": False, "error": error}), 400
+        data = _inject()
+        data["extra_cols"] = cols
+        _save_json(INJECT_PATH, data)
     total = sum(len(col["pages"]) for col in cols)
     log.write("ADMIN", "栏目与文章已保存：%d 个栏目 / %d 篇文章" % (len(cols), total))
     return jsonify({"ok": True, "cols": cols})
@@ -386,6 +406,8 @@ def api_password():
     if not logged_in():
         return jsonify({"ok": False, "error": "未登录"}), 401
     payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "数据结构错误"}), 400
     old = str(payload.get("old") or "")
     new = str(payload.get("new") or "")
     admin = _admin()
@@ -489,6 +511,8 @@ def api_attach():
     if not logged_in():
         return jsonify({"ok": False, "error": "未登录"}), 401
     payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "数据结构错误"}), 400
     src = os.path.abspath(os.path.normpath(str(payload.get("path") or "")))
     if not os.path.isfile(src):
         return jsonify({"ok": False, "error": "文件不存在"}), 400
@@ -516,7 +540,8 @@ def api_reset():
     """恢复默认注入内容（不影响密码）。"""
     if not logged_in():
         return jsonify({"ok": False, "error": "未登录"}), 401
-    _save_json(INJECT_PATH, DEFAULT_INJECT)
+    with _config_lock:
+        _save_json(INJECT_PATH, DEFAULT_INJECT)
     return jsonify({"ok": True, "data": _inject()})
 
 

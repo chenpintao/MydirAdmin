@@ -47,7 +47,10 @@ def _clean_extras(raw):
         if not name:
             continue
         pages = []
-        for pg in (col.get("pages") or [])[:30]:
+        raw_pages = col.get("pages") or []
+        if not isinstance(raw_pages, list):
+            continue
+        for pg in raw_pages[:30]:
             if not isinstance(pg, dict):
                 continue
             try:
@@ -82,6 +85,8 @@ def settings():
         with open(INJECT_PATH, "r", encoding="utf-8") as f:
             raw = json.load(f)
     except Exception:
+        return dict(DEFAULT_SETTINGS)
+    if not isinstance(raw, dict):
         return dict(DEFAULT_SETTINGS)
     data = dict(DEFAULT_SETTINGS)
     if isinstance(raw, dict):
