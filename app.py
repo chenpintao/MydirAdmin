@@ -96,13 +96,15 @@ def _secret_key():
     try:
         with open(SECRET_PATH, "r", encoding="utf-8") as f:
             key = f.read().strip()
-        return key or uuid.uuid4().hex
-    except Exception:
-        return "mydiradmin-fallback-key"
+        if not key:
+            raise ValueError("Empty session secret")
+        return key
+    except OSError as exc:
+        raise RuntimeError("Cannot read session secret: %s" % SECRET_PATH) from exc
 
 
 def _admin():
-    return _load_json(ADMIN_PATH, {"hash": generate_password_hash(DEFAULT_PASSWORD)})
+    return _load_json(ADMIN_PATH, {})
 
 
 def _inject():
@@ -319,7 +321,10 @@ def _inject_url(data=None):
     if url:
         return url
     info = _address_info()
-    host = info["hotspot"] or info["lan"] or "127.0.0.1"
+    if os.environ.get("MYDIR_NETWORK_MODE", "").lower() == "lan":
+        host = info["lan"] or "127.0.0.1"
+    else:
+        host = info["hotspot"] or info["lan"] or "127.0.0.1"
     return "http://%s:%d" % (host, PORT)
 
 
@@ -349,7 +354,7 @@ def api_inject():
         return jsonify({"ok": False, "error": "未登录"}), 401
     if request.method == "GET":
         return jsonify({"ok": True, "data": _inject()})
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "数据结构错误"}), 400
     with _config_lock:
@@ -370,7 +375,7 @@ def api_extras():
         return jsonify({"ok": False, "error": "未登录"}), 401
     if request.method == "GET":
         return jsonify({"ok": True, "cols": _inject().get("extra_cols") or []})
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "数据结构错误"}), 400
     with _config_lock:
@@ -405,7 +410,7 @@ def api_tokens_clear():
 def api_password():
     if not logged_in():
         return jsonify({"ok": False, "error": "未登录"}), 401
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "数据结构错误"}), 400
     old = str(payload.get("old") or "")
@@ -510,7 +515,7 @@ def api_attach():
     """把远程选中的本机文件复制到 data/files，返回可写进正文的占位名。"""
     if not logged_in():
         return jsonify({"ok": False, "error": "未登录"}), 401
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "数据结构错误"}), 400
     src = os.path.abspath(os.path.normpath(str(payload.get("path") or "")))

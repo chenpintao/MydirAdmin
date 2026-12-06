@@ -162,8 +162,13 @@ def create_proxy_app():
             log.error("HTTP", "转发失败 %s%s" % (host, "/" + path), e)
             return Response("proxy error: %s" % e, status=502)
 
-        content = resp.content
-        resp.close()
+        try:
+            content = resp.content
+        except requests.RequestException as e:
+            log.error("HTTP", "读取上游响应失败 %s%s" % (host, "/" + path), e)
+            return Response("upstream response failed", status=502)
+        finally:
+            resp.close()
         if host in api_hosts and "json" in (resp.headers.get("content-type") or "").lower():
             try:
                 doc = json.loads(content.decode("utf-8", "replace"))

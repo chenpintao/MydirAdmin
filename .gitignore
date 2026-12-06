@@ -1,4 +1,6 @@
 __pycache__/
-*.pyc
-logs/
+*.py[cod]
 data/
+logs/
+.venv/
+venv/

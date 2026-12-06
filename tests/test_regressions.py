@@ -12,6 +12,11 @@ class RegressionTests(unittest.TestCase):
     def test_secret_is_persisted_before_flask_configuration(self):
         self.assertEqual(admin.app.secret_key, admin._secret_key())
 
+    def test_invalid_admin_file_does_not_restore_default_password(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(admin, 'ADMIN_PATH', os.path.join(directory, 'missing.json')):
+                self.assertNotIn('hash', admin._admin())
+
     def test_dns_a_and_aaaa_with_additional_record(self):
         question = b'\x03www\x07example\x03com\x00'
         for qtype in (1, 28):
@@ -46,7 +51,27 @@ class RegressionTests(unittest.TestCase):
         with client.session_transaction() as session:
             session['ok'] = True
         for endpoint in ('inject', 'extras', 'password', 'attach'):
-            self.assertEqual(client.post('/api/' + endpoint, json=[1]).status_code, 400)
+            for payload in ([1], [], None, False):
+                self.assertEqual(client.post('/api/' + endpoint, json=payload).status_code, 400)
+
+    def test_lan_mode_does_not_prefer_hotspot(self):
+        ips = ['192.168.137.1', '192.168.1.10']
+        with patch.dict(os.environ, {'MYDIR_NETWORK_MODE': 'lan'}), \
+                patch.object(inject, 'local_ips', return_value=ips), \
+                patch.object(admin, 'local_ips', return_value=ips):
+            self.assertEqual(inject.answer_ip(), '192.168.1.10')
+            self.assertEqual(dns._hotspot_ip(), '')
+            self.assertIn('192.168.1.10', admin._inject_url({'link_url': ''}))
+
+    def test_dns_bind_failure_reports_ready_and_error(self):
+        with patch.object(dns, '_hotspot_ip', return_value=''), \
+                patch.object(dns.config, 'network', return_value={'dns_port': -1}):
+            thread = dns.DNSThread()
+            thread.start()
+            self.assertTrue(thread.ready.wait(5))
+            thread.join(5)
+            self.assertFalse(thread.running)
+            self.assertTrue(thread.start_error)
 
 
 if __name__ == '__main__':

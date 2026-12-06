@@ -6,6 +6,7 @@
 所有收包 / 命中 / 转发 / 异常都写入运行日志（logs/mydir.log，8050 页面可看）。
 """
 import queue
+import os
 import socket
 import threading
 import time
@@ -77,6 +78,8 @@ class DNSThread(threading.Thread):
         self.cache = {}
         self.cache_lock = threading.Lock()
         self.bound = ""
+        self.ready = threading.Event()
+        self.start_error = None
 
     def send_reply(self, data, addr):
         with self.send_lock:
@@ -127,8 +130,10 @@ class DNSThread(threading.Thread):
             try:
                 sock.settimeout(1.2)
                 sock.sendto(data, (upstream, 53))
-                resp, _ = sock.recvfrom(4096)
-                if len(resp) >= 2:
+                resp, source = sock.recvfrom(4096)
+                if source[0] != upstream or source[1] != 53 or len(resp) < 12 or resp[:2] != data[:2] or not (resp[2] & 0x80):
+                    continue
+                if len(resp) >= 12:
                     with self.cache_lock:
                         if len(self.cache) >= 2048:
                             self.cache.clear()
@@ -142,8 +147,22 @@ class DNSThread(threading.Thread):
         log.warn("DNS", "上游全部失败 %s（来自 %s）" % (domain, addr[0]))
 
     def run(self):
+        try:
+            self._run()
+        except Exception as e:
+            self.start_error = str(e)
+            log.error("DNS", "DNS 服务异常退出", e)
+        finally:
+            self.running = False
+            STATE.update(running=False, alive=False)
+            self.ready.set()
+            if self.sock:
+                self.sock.close()
+
+    def _run(self):
         port = int(config.network().get("dns_port") or 53)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock = sock
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         except OSError:
@@ -171,6 +190,7 @@ class DNSThread(threading.Thread):
                 log.error("DNS", "绑定 0.0.0.0:%d 失败" % port, e)
         if not bound:
             log.error("DNS", "绑定 %d 端口失败（被占用或无可用网卡，需要管理员权限）" % port)
+            self.start_error = "无法绑定 DNS 端口 %d，请检查端口占用和权限" % port
             sock.close()
             return
         self.sock = sock
@@ -180,6 +200,7 @@ class DNSThread(threading.Thread):
         self.worker.start()
         STATE.update(bound=bound, running=True, alive=True,
                      last_time="", last_domain="", last_from="")
+        self.ready.set()
         hijacked = ",".join(sorted(config.hosts("hijack_hosts"))) or "(空)"
         log.write("DNS", "已启动 %s:%d（%r），劫持域名 %s → %s" % (
             bound, port, sock.getsockname(), hijacked, inject.answer_ip()))
@@ -226,6 +247,8 @@ class DNSThread(threading.Thread):
 
 
 def _hotspot_ip():
+    if os.environ.get("MYDIR_NETWORK_MODE", "").lower() == "lan":
+        return ""
     for ip in inject.local_ips():
         if ip.startswith(inject.HOTSPOT_PREFIXES):
             return ip

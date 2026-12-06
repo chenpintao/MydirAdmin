@@ -133,9 +133,12 @@ def local_ips():
 
 def answer_ip():
     ips = local_ips()
-    for ip in ips:
-        if ip.startswith(HOTSPOT_PREFIXES):
-            return ip
+    if os.environ.get("MYDIR_NETWORK_MODE", "").lower() == "lan":
+        ips = [ip for ip in ips if not ip.startswith(HOTSPOT_PREFIXES)]
+    else:
+        for ip in ips:
+            if ip.startswith(HOTSPOT_PREFIXES):
+                return ip
     return ips[0] if ips else "127.0.0.1"
 
 
@@ -289,9 +292,10 @@ def _attach_type(url):
 def _attach_anchor(text, url):
     """附件按平台原生方式打开：调 App 的 JsToJava.open_file(url, 类型)，没有桥就走默认跳转。"""
     kind = _attach_type(url)
-    return ('<a href="%s" onclick="if(window.JsToJava&&window.JsToJava.open_file){'
-            "window.JsToJava.open_file('%s','%s');return false;}\">%s</a>"
-            % (url, url, kind, text))
+    script = ("if(window.JsToJava&&window.JsToJava.open_file){"
+              "window.JsToJava.open_file(%s,%s);return false;}" %
+              (json.dumps(url), json.dumps(kind)))
+    return '<a href="%s" onclick="%s">%s</a>' % (url, escape(script, quote=True), text)
 
 
 def _link_repl(m):
