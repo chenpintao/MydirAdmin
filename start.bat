@@ -17,19 +17,23 @@ goto dependencies
 
 :dependencies
 if /i "%~1"=="hotspot" set "MODE=hotspot"
-where python >nul 2>nul
-if errorlevel 1 (
-  echo Python not found. Please install Python 3.8+ first.
-  pause
-  exit /b 1
+set "PYTHON=%~dp0runtime\python\python.exe"
+if not exist "%PYTHON%" (
+  set "PYTHON=python"
+  where python >nul 2>nul
+  if errorlevel 1 (
+    echo Python not found. Please install Python 3.8+ first.
+    pause
+    exit /b 1
+  )
 )
 
-python -c "import flask, requests" >nul 2>nul
+"%PYTHON%" -c "import flask, requests" >nul 2>nul
 if errorlevel 1 (
   echo Installing dependencies...
-  python -m pip install -r requirements.txt
+  "%PYTHON%" -m pip install -r requirements.txt
   if errorlevel 1 (
-    echo Install failed. Run manually: pip install -r requirements.txt
+    echo Install failed. Check that pip is available for the selected Python.
     pause
     exit /b 1
   )
@@ -40,7 +44,7 @@ echo Starting Windows hotspot...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0hotspot.ps1"
 if errorlevel 1 (
   echo Hotspot startup failed. Run as administrator and check Wi-Fi adapter support.
-  echo For LAN mode, start the server manually with: python server.py
+  echo For LAN mode, select DNS / LAN mode in start.bat.
   pause
   exit /b 1
 )
@@ -49,6 +53,6 @@ if errorlevel 1 (
 set "MYDIR_NETWORK_MODE=%MODE%"
 echo Starting MydirAdmin (DNS 53 + proxy 80 + admin 8050)...
 echo Administrator privileges are required for ports 53 and 80.
-python server.py
+"%PYTHON%" server.py
 if errorlevel 1 echo Server failed. Check errors above and logs\mydir.log.
 pause

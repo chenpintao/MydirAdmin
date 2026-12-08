@@ -112,23 +112,99 @@ def settings():
 HOTSPOT_PREFIXES = ("192.168.137.", "192.168.43.", "172.20.10.")
 
 
-def local_ips():
-    ips = []
+def _is_usable_ip(ip):
+    """过滤平板无法访问的地址（回环、未联网网卡的 169.254.x 等）。"""
     try:
-        ips = [ip for ip in socket.gethostbyname_ex(socket.gethostname())[2]
-               if not ip.startswith("127.")]
-    except Exception:
+        parts = [int(part) for part in str(ip).split(".")]
+    except (TypeError, ValueError):
+        return False
+    if len(parts) != 4 or any(part < 0 or part > 255 for part in parts):
+        return False
+    # 0.0.0.0 / 127.x 回环 / 255.255.255.255 都不是可连接地址
+    if parts[0] in (0, 127) or parts == [255, 255, 255, 255]:
+        return False
+    # 169.254.x.x 是网卡未拿到 DHCP 时的自动专用地址（APIPA），别的设备不可达
+    if parts[0] == 169 and parts[1] == 254:
+        return False
+    return True
+
+
+def _route_ip():
+    """当前默认路由使用的本机 IP（UDP connect 不会真的发包）。"""
+    targets = list(config.network().get("dns_upstreams") or [])
+    targets += ["223.5.5.5", "114.114.114.114", "8.8.8.8"]
+    for target in targets:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((target, 53))
+            ip = sock.getsockname()[0]
+            if _is_usable_ip(ip):
+                return ip
+        except Exception:
+            pass
+        finally:
+            sock.close()
+    return ""
+
+
+def _windows_ips():
+    """Windows 下枚举所有网卡 IPv4（主机名解析可能只返回 169.254 的虚拟网卡）。"""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        import struct
+        from ctypes import wintypes
+
+        class MIB_IPADDRROW(ctypes.Structure):
+            _fields_ = [
+                ("dwAddr", wintypes.DWORD),
+                ("dwIndex", wintypes.DWORD),
+                ("dwMask", wintypes.DWORD),
+                ("dwBCastAddr", wintypes.DWORD),
+                ("dwReasmSize", wintypes.DWORD),
+                ("unused1", wintypes.USHORT),
+                ("wType", wintypes.USHORT),
+            ]
+
+        size = wintypes.ULONG(0)
+        iphlpapi = ctypes.windll.iphlpapi
+        iphlpapi.GetIpAddrTable(None, ctypes.byref(size), 0)
+        if not size.value:
+            return []
+        buf = ctypes.create_string_buffer(size.value)
+        if iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), 0) != 0:
+            return []
+        count = ctypes.c_uint32.from_buffer(buf).value
+        base = ctypes.addressof(buf) + ctypes.sizeof(ctypes.c_uint32)
+        step = ctypes.sizeof(MIB_IPADDRROW)
         ips = []
+        for index in range(min(count, 256)):
+            row = MIB_IPADDRROW.from_address(base + index * step)
+            ips.append(socket.inet_ntoa(struct.pack("<I", row.dwAddr)))
+        return ips
+    except Exception:
+        return []
+
+
+def local_ips():
+    """可被平板访问的本机 IPv4，默认路由地址排在最前面。"""
+    candidates = []
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("223.5.5.5", 53))
-        main = s.getsockname()[0]
-        s.close()
-        if main and not main.startswith("127.") and main not in ips:
-            ips.append(main)
+        candidates += socket.gethostbyname_ex(socket.gethostname())[2]
     except Exception:
         pass
-    return sorted(set(ips))
+    candidates += _windows_ips()
+    ips = []
+    for ip in candidates:
+        if _is_usable_ip(ip) and ip not in ips:
+            ips.append(ip)
+    main = _route_ip()
+    if main:
+        if main in ips:
+            ips.remove(main)
+        ips.insert(0, main)
+    return ips
 
 
 def answer_ip():

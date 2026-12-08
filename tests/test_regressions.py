@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import app as admin
-from hijack import dns, inject
+from hijack import dns, inject, proxy
 
 
 class RegressionTests(unittest.TestCase):
@@ -50,9 +50,58 @@ class RegressionTests(unittest.TestCase):
         client = admin.app.test_client()
         with client.session_transaction() as session:
             session['ok'] = True
-        for endpoint in ('inject', 'extras', 'password', 'attach'):
+        for endpoint in ('inject', 'extras', 'password', 'attach', 'network'):
             for payload in ([1], [], None, False):
                 self.assertEqual(client.post('/api/' + endpoint, json=payload).status_code, 400)
+
+    def test_ip_hosts_validation(self):
+        self.assertEqual(admin._validate_network({})[1], 'IP 白名单格式错误')
+        cleaned, error = admin._validate_network({
+            'ip_hosts': ['192.168.1.34', '192.168.1.34', ''],
+            'ip_host_targets': {'192.168.1.34': '127.0.0.1:8090'},
+        })
+        self.assertIsNone(error)
+        self.assertEqual(cleaned['ip_hosts'], ['192.168.1.34'])
+        self.assertEqual(cleaned['ip_host_targets'], {'192.168.1.34': '127.0.0.1:8090'})
+        self.assertIsNotNone(admin._validate_network({'ip_hosts': ['999.1.1.1']})[1])
+        self.assertIsNotNone(admin._validate_network({
+            'ip_hosts': ['192.168.1.34'], 'ip_host_targets': {'192.168.1.99': '127.0.0.1:1'},
+        })[1])
+        self.assertIsNotNone(admin._validate_network({
+            'ip_hosts': ['192.168.1.34'], 'ip_host_targets': {'192.168.1.34': 'https://x:443'},
+        })[1])
+
+    def test_proxy_ip_host_whitelist(self):
+        class FakeResponse:
+            status_code = 200
+            content = b'pong'
+            headers = {'content-type': 'text/plain'}
+
+            class raw:
+                headers = {}
+
+            def close(self):
+                pass
+
+        net = dict(admin.net_config.DEFAULTS, ip_hosts=['192.168.1.34'])
+        with patch.object(proxy.config, 'network', return_value=net), \
+                patch.object(proxy, '_ip_host_target', return_value='127.0.0.1:8090'), \
+                patch.object(proxy.requests, 'request', return_value=FakeResponse()) as forward:
+            client = proxy.create_proxy_app().test_client()
+            allowed = client.get('/__nova__/api/ping', headers={'Host': '192.168.1.34'})
+            self.assertEqual(allowed.status_code, 200)
+            self.assertEqual(forward.call_args[1]['url'], 'http://127.0.0.1:8090/__nova__/api/ping')
+            denied = client.get('/__nova__/api/ping', headers={'Host': '10.0.0.2'})
+            self.assertEqual(denied.status_code, 404)
+
+    def test_ip_host_target_defaults(self):
+        self.assertEqual(proxy._normalize_target('192.168.1.34:8090'), '192.168.1.34:8090')
+        self.assertEqual(proxy._normalize_target('http://192.168.1.34:8090'), '192.168.1.34:8090')
+        self.assertEqual(proxy._normalize_target('https://192.168.1.34:8090'), '')
+        with patch.object(proxy.inject, 'local_ips', return_value=['192.168.1.34']), \
+                patch.object(proxy.config, 'ip_host_targets', return_value={}):
+            self.assertEqual(proxy._ip_host_target('192.168.1.34', 80, 8050), '127.0.0.1:8050')
+            self.assertEqual(proxy._ip_host_target('10.0.0.2', 80, 8050), '10.0.0.2:80')
 
     def test_lan_mode_does_not_prefer_hotspot(self):
         ips = ['192.168.137.1', '192.168.1.10']
@@ -62,6 +111,16 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(inject.answer_ip(), '192.168.1.10')
             self.assertEqual(dns._hotspot_ip(), '')
             self.assertIn('192.168.1.10', admin._inject_url({'link_url': ''}))
+
+    def test_link_local_apipa_address_is_not_used(self):
+        self.assertFalse(inject._is_usable_ip('169.254.77.103'))
+        self.assertTrue(inject._is_usable_ip('192.168.1.34'))
+        with patch.object(inject.socket, 'gethostbyname_ex',
+                          return_value=('host', [], ['169.254.77.103', '192.168.1.34'])), \
+                patch.object(inject, '_windows_ips', return_value=[]), \
+                patch.object(inject, '_route_ip', return_value='192.168.1.34'):
+            self.assertEqual(inject.local_ips(), ['192.168.1.34'])
+            self.assertEqual(inject.answer_ip(), '192.168.1.34')
 
     def test_dns_bind_failure_reports_ready_and_error(self):
         with patch.object(dns, '_hotspot_ip', return_value=''), \

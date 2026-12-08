@@ -106,6 +106,64 @@
     });
   }
 
+  function loadNetwork() {
+    api("/api/network").then(function (res) {
+      if (!res.ok) {
+        toast(res.error || "读取白名单失败");
+        return;
+      }
+      var hosts = res.ip_hosts || [];
+      $("ip_hosts").value = hosts.join("\n");
+      var targets = res.ip_host_targets || {};
+      var lines = [];
+      for (var ip in targets) {
+        if (Object.prototype.hasOwnProperty.call(targets, ip)) {
+          lines.push(ip + "=" + targets[ip]);
+        }
+      }
+      $("ip_host_targets").value = lines.join("\n");
+    }, function (err) {
+      toast("读取白名单失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function saveNetwork() {
+    var hosts = ($("ip_hosts").value || "").split(/[\s,;]+/);
+    var cleaned = [];
+    for (var i = 0; i < hosts.length; i++) {
+      var ip = hosts[i].trim();
+      if (ip && cleaned.indexOf(ip) < 0) cleaned.push(ip);
+    }
+    var targets = {};
+    var raw = ($("ip_host_targets").value || "").split(/\n/);
+    for (var j = 0; j < raw.length; j++) {
+      var line = raw[j].trim();
+      if (!line) continue;
+      var at = line.indexOf("=");
+      if (at < 0) { toast("转发目标格式错误：" + line); return; }
+      var key = line.slice(0, at).trim();
+      var value = line.slice(at + 1).trim();
+      if (key && value) targets[key] = value;
+    }
+    var btn = $("btn-network-save");
+    btn.disabled = true;
+    $("network-state").textContent = "保存中…";
+    api("/api/network", { ip_hosts: cleaned, ip_host_targets: targets }).then(function (res) {
+      btn.disabled = false;
+      $("network-state").textContent = "";
+      if (res.ok) {
+        toast("IP 白名单已保存");
+        loadNetwork();
+      } else {
+        toast(res.error || "保存失败");
+      }
+    }, function (err) {
+      btn.disabled = false;
+      $("network-state").textContent = "";
+      toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
   function save() {
     var btn = $("btn-save");
     btn.disabled = true;
@@ -595,6 +653,7 @@
 
   function bind() {
     on("btn-save", "click", save);
+    on("btn-network-save", "click", saveNetwork);
     on("btn-reset", "click", reset);
     on("btn-pwd", "click", changePassword);
     on("btn-token-refresh", "click", loadTokens);
@@ -619,6 +678,7 @@
     bind();
     refreshStatus();
     loadConfig();
+    loadNetwork();
     loadTokens();
     loadLogs();
     startLogAuto();

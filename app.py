@@ -8,10 +8,10 @@
 
 Loshop & Cpt
 """
+import ipaddress
 import json
 import os
 import shutil
-import socket
 import tempfile
 import threading
 import time
@@ -23,6 +23,8 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from hijack import log
 from hijack import dns as dns_state
+from hijack import inject as inject_state
+from hijack import config as net_config
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
@@ -128,22 +130,8 @@ _config_lock = threading.RLock()
 
 # ----------------------------- 本机地址 -----------------------------
 def local_ips():
-    ips = []
-    try:
-        ips = [ip for ip in socket.gethostbyname_ex(socket.gethostname())[2]
-               if not ip.startswith("127.")]
-    except Exception:
-        ips = []
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("223.5.5.5", 53))
-        main = s.getsockname()[0]
-        s.close()
-        if main and not main.startswith("127.") and main not in ips:
-            ips.append(main)
-    except Exception:
-        pass
-    return sorted(set(ips))
+    """与 DNS 劫持共用同一套地址筛选，避免管理页显示 169.254.x。"""
+    return inject_state.local_ips()
 
 
 def _address_info():
@@ -261,6 +249,71 @@ def _validate_extras(cols):
     return result, None
 
 
+def _valid_ipv4(value):
+    try:
+        ipaddress.IPv4Address(str(value).strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_target(value):
+    """转发目标只接受 http://host:port 或 host:port。"""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(text)
+        if parsed.scheme.lower() != "http" or not parsed.hostname:
+            return False
+        port = parsed.port or 80
+        return 0 < port <= 65535
+    except ValueError:
+        return False
+
+
+def _validate_network(payload):
+    """校验 Host IP 白名单与可选的转发目标。"""
+    hosts = payload.get("ip_hosts")
+    if not isinstance(hosts, list):
+        return None, "IP 白名单格式错误"
+    cleaned = []
+    for item in hosts:
+        ip = str(item or "").strip()
+        if not ip:
+            continue
+        if not _valid_ipv4(ip):
+            return None, "无效的 IPv4 地址：%s" % ip
+        if ip not in cleaned:
+            cleaned.append(ip)
+    if len(cleaned) > 50:
+        return None, "白名单最多 50 个 IP"
+
+    targets = payload.get("ip_host_targets")
+    clean_targets = {}
+    if targets is not None:
+        if not isinstance(targets, dict):
+            return None, "转发目标格式错误"
+        for key, value in targets.items():
+            ip = str(key or "").strip()
+            target = str(value or "").strip()
+            if not ip and not target:
+                continue
+            if not _valid_ipv4(ip):
+                return None, "转发目标的 IP 无效：%s" % ip
+            if not target:
+                continue
+            if not _valid_target(target):
+                return None, "转发目标格式错误：%s（应为 host:port）" % target
+            if ip not in cleaned:
+                return None, "转发目标 %s 不在白名单中" % ip
+            clean_targets[ip] = target
+    return {"ip_hosts": cleaned, "ip_host_targets": clean_targets}, None
+
+
 # ----------------------------- Flask -----------------------------
 app = Flask(__name__)
 _ensure_files()
@@ -346,6 +399,37 @@ def api_status():
         "dns": dict(dns_state.STATE),
     })
     return jsonify(info)
+
+
+@app.route("/api/network", methods=["GET", "POST"])
+def api_network():
+    """HTTP 代理 Host 白名单：允许用 IP 直连的请求通过，并可指定转发后端。"""
+    if not logged_in():
+        return jsonify({"ok": False, "error": "未登录"}), 401
+    if request.method == "GET":
+        net = net_config.network()
+        return jsonify({
+            "ok": True,
+            "ip_hosts": net.get("ip_hosts") or [],
+            "ip_host_targets": net.get("ip_host_targets") or {},
+            "local_ips": local_ips(),
+            "http_port": int(net.get("http_port") or 80),
+            "admin_port": int(net.get("admin_port") or PORT),
+        })
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "数据结构错误"}), 400
+    with _config_lock:
+        cleaned, error = _validate_network(payload)
+        if error:
+            return jsonify({"ok": False, "error": error}), 400
+        data = _load_json(net_config.NET_PATH, net_config.DEFAULTS)
+        data.update(cleaned)
+        _save_json(net_config.NET_PATH, data)
+        net_config.clear_cache()
+    log.write("ADMIN", "IP 白名单已保存：%s" % (
+        ", ".join(cleaned["ip_hosts"]) or "（空）"))
+    return jsonify(dict(ok=True, **cleaned))
 
 
 @app.route("/api/inject", methods=["GET", "POST"])

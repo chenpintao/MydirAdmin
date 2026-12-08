@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """HTTP 透明代理（80）：平台 API 透传 + 注入改写 + 凭据记录。
 
-只处理 data/network.json 中 api_hosts 列出的域名，其余请求直接 404。
-转发时按真实公网 IP 直连（Host 头保留原域名），避免本机 DNS 回环。
+只处理 data/network.json 中 api_hosts / web_hosts 列出的域名和 ip_hosts 列出的
+Host IP，其余请求直接 404。转发时按真实公网 IP 直连（Host 头保留原域名），
+避免本机 DNS 回环。白名单 IP 可额外用 ip_host_targets 指定转发后端。
 """
 import json
 import os
 import socket
 import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 from flask import Flask, Response, request
@@ -84,6 +86,32 @@ def _upstream_ips(host, port):
     return [ip for ip in ips if ip not in local]
 
 
+def _normalize_target(raw):
+    """把 192.168.1.34:8090 / http://host:8090 统一成 host:port。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        parsed = urlsplit(text)
+        if parsed.scheme.lower() != "http" or not parsed.hostname:
+            return ""
+        return "%s:%d" % (parsed.hostname, parsed.port or 80)
+    except ValueError:
+        return ""
+
+
+def _ip_host_target(host, http_port, admin_port):
+    """白名单 IP 的转发目标：显式配置优先；本机 IP 默认转到管理端，避免回环。"""
+    target = _normalize_target(config.ip_host_targets().get(host))
+    if target:
+        return target
+    if host in set(inject.local_ips()):
+        return "127.0.0.1:%d" % admin_port
+    return "%s:%d" % (host, http_port)
+
+
 def _cors_headers(req):
     """本地注入应答必须带 CORS 头，否则 WebView 跨域 XHR 会被浏览器拦截（App 显示 NetworkError）。"""
     origin = (req.headers.get("Origin") or "*").strip()
@@ -109,7 +137,9 @@ def create_proxy_app():
 
     def handle(path):
         host = (request.headers.get("Host") or "").split(":")[0].strip().lower()
-        if host not in api_hosts and host not in web_hosts:
+        ip_hosts = config.hosts("ip_hosts")
+        is_ip_host = host in ip_hosts
+        if host not in api_hosts and host not in web_hosts and not is_ip_host:
             log.write("HTTP", "非平台域名 %s %s%s → 404（来自 %s）" % (
                 host, request.method, "/" + path, request.remote_addr))
             return Response("not found", status=404)
@@ -139,12 +169,22 @@ def create_proxy_app():
                 out.headers[key] = value
             return out
 
-        ips = _upstream_ips(host, http_port)
-        if not ips:
-            log.error("HTTP", "上游解析失败 %s（%s）" % (host, "/" + path))
-            return Response("upstream resolve failed", status=502)
+        if is_ip_host:
+            target = _ip_host_target(host, http_port, admin_port)
+            if not target or target in ("127.0.0.1:%d" % http_port,
+                                        "localhost:%d" % http_port):
+                log.error("HTTP", "IP 白名单转发目标无效或回环 %s → %s（%s）" % (
+                    host, target or "(空)", "/" + path))
+                return Response("invalid ip host target", status=502)
+            upstream = target
+        else:
+            ips = _upstream_ips(host, http_port)
+            if not ips:
+                log.error("HTTP", "上游解析失败 %s（%s）" % (host, "/" + path))
+                return Response("upstream resolve failed", status=502)
+            upstream = ips[0]
 
-        url = "http://%s/%s" % (ips[0], path)
+        url = "http://%s/%s" % (upstream, path)
         if request.query_string:
             url += "?" + request.query_string.decode("latin1")
         headers = {k: v for k, v in request.headers.items()
@@ -176,8 +216,10 @@ def create_proxy_app():
                 content = json.dumps(doc, ensure_ascii=False).encode("utf-8")
             except Exception as e:
                 log.error("HTTP", "接口改写失败 %s" % ("/" + path,), e)
-        log.write("HTTP", "透传 %s%s → %s（%d 字节，来自 %s）" % (
-            host, "/" + path, resp.status_code, len(content), request.remote_addr))
+        label = "IP 白名单透传" if is_ip_host else "透传"
+        log.write("HTTP", "%s %s%s → %s（%d 字节，来自 %s）" % (
+            label, host, "/" + path, resp.status_code, len(content),
+            request.remote_addr))
 
         out_headers = [(k, v) for k, v in resp.raw.headers.items()
                        if k.lower() not in HOP_BY_HOP
